@@ -1,0 +1,1565 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>モンスタークエスト</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { background:#1a1c2c; color:#eee; font-family:monospace; height:100%; }
+  body { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; padding:10px; }
+  canvas { image-rendering:pixelated; image-rendering:crisp-edges; border:4px solid #3b4070; border-radius:6px; background:#000; max-width:100%; height:auto; }
+  #hint { font-size:12px; color:#8a90c0; text-align:center; line-height:1.6; }
+  #pad { display:none; width:100%; max-width:480px; justify-content:space-between; align-items:center; user-select:none; -webkit-user-select:none; touch-action:none; }
+  @media (pointer: coarse) { #pad { display:flex; } #hint .kb { display:none; } }
+  .dpad { display:grid; grid-template-columns:repeat(3,46px); grid-template-rows:repeat(3,46px); gap:2px; }
+  .btn { background:#3b4070; border-radius:8px; display:flex; align-items:center; justify-content:center; font-size:18px; color:#cdd2ff; }
+  .btn:active { background:#5a62b0; }
+  .ab { display:flex; gap:14px; }
+  .ab .btn { width:56px; height:56px; border-radius:50%; font-weight:bold; }
+</style>
+</head>
+<body>
+<canvas id="game" width="480" height="352"></canvas>
+<div id="pad">
+  <div class="dpad">
+    <div></div><div class="btn" data-k="up">▲</div><div></div>
+    <div class="btn" data-k="left">◀</div><div></div><div class="btn" data-k="right">▶</div>
+    <div></div><div class="btn" data-k="down">▼</div><div></div>
+  </div>
+  <div class="ab">
+    <div class="btn" data-k="B">B</div>
+    <div class="btn" data-k="A">A</div>
+  </div>
+</div>
+<div id="hint">
+  <span class="kb">移動: 矢印キー / WASD ｜ 決定: Z または Enter ｜ キャンセル・メニュー: X</span>
+</div>
+
+<script>
+'use strict';
+// ================================================================
+// モンスタークエスト - レトロ風モンスター収集RPG (単一ファイル版)
+// ================================================================
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+const TILE = 32;           // 画面上のタイルサイズ(px)
+const VIEW_W = 15, VIEW_H = 11;
+
+// ---------------- オーディオ (ピコピコ音) ----------------
+let actx = null;
+function beep(freq, dur, type, vol) {
+  try {
+    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = type || 'square'; o.frequency.value = freq;
+    g.gain.value = vol || 0.03;
+    g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + dur);
+    o.connect(g); g.connect(actx.destination);
+    o.start(); o.stop(actx.currentTime + dur);
+  } catch (e) {}
+}
+const sndOk = () => beep(880, 0.08);
+const sndCancel = () => beep(440, 0.08);
+const sndHit = () => beep(160, 0.15, 'sawtooth', 0.05);
+const sndHeal = () => { beep(660, 0.1); setTimeout(() => beep(990, 0.15), 100); };
+const sndCatch = () => { beep(523, 0.1); setTimeout(() => beep(659, 0.1), 110); setTimeout(() => beep(784, 0.2), 220); };
+const sndLevel = () => { beep(523, 0.08); setTimeout(() => beep(659, 0.08), 90); setTimeout(() => beep(784, 0.08), 180); setTimeout(() => beep(1046, 0.2), 270); };
+
+// ---------------- 入力 ----------------
+const held = {};
+const pressQueue = [];
+function mapKey(k) {
+  switch (k) {
+    case 'ArrowUp': case 'w': case 'W': return 'up';
+    case 'ArrowDown': case 's': case 'S': return 'down';
+    case 'ArrowLeft': case 'a': case 'A': return 'left';
+    case 'ArrowRight': case 'd': case 'D': return 'right';
+    case 'z': case 'Z': case 'Enter': return 'A';
+    case 'x': case 'X': case 'Escape': return 'B';
+  }
+  return null;
+}
+window.addEventListener('keydown', e => {
+  const k = mapKey(e.key);
+  if (k) { e.preventDefault(); if (!e.repeat) { pressQueue.push(k); held[k] = true; } }
+});
+window.addEventListener('keyup', e => {
+  const k = mapKey(e.key);
+  if (k) held[k] = false;
+});
+document.querySelectorAll('#pad .btn').forEach(b => {
+  const k = b.dataset.k;
+  if (!k) return;
+  b.addEventListener('pointerdown', e => { e.preventDefault(); pressQueue.push(k); held[k] = true; });
+  b.addEventListener('pointerup', () => held[k] = false);
+  b.addEventListener('pointerleave', () => held[k] = false);
+});
+function popKey() { return pressQueue.shift() || null; }
+
+// ---------------- タイプ相性 ----------------
+const CHART = {
+  'ほのお':   { 'くさ': 2, 'みず': 0.5, 'ほのお': 0.5, 'いわ': 0.5 },
+  'みず':     { 'ほのお': 2, 'いわ': 2, 'みず': 0.5, 'くさ': 0.5 },
+  'くさ':     { 'みず': 2, 'いわ': 2, 'ほのお': 0.5, 'くさ': 0.5, 'ひこう': 0.5, 'どく': 0.5 },
+  'でんき':   { 'みず': 2, 'ひこう': 2, 'くさ': 0.5, 'いわ': 0.5, 'でんき': 0.5 },
+  'いわ':     { 'ほのお': 2, 'ひこう': 2 },
+  'ひこう':   { 'くさ': 2, 'いわ': 0.5, 'でんき': 0.5 },
+  'エスパー': { 'どく': 2, 'エスパー': 0.5 },
+  'どく':     { 'くさ': 2, 'どく': 0.5, 'いわ': 0.5 },
+  'ノーマル': { 'いわ': 0.5 },
+};
+function typeEff(atkType, defType) {
+  return (CHART[atkType] && CHART[atkType][defType]) || 1;
+}
+const TYPE_COLOR = {
+  'ほのお': '#f08030', 'みず': '#6890f0', 'くさ': '#78c850', 'でんき': '#f8d030',
+  'いわ': '#b8a038', 'ひこう': '#a890f0', 'エスパー': '#f85888', 'どく': '#a040a0', 'ノーマル': '#a8a878',
+};
+
+// ---------------- わざ ----------------
+const MOVES = {
+  tackle:      { name: 'たいあたり',     type: 'ノーマル', power: 35 },
+  scratch:     { name: 'ひっかく',       type: 'ノーマル', power: 40 },
+  growl:       { name: 'なきごえ',       type: 'ノーマル', power: 0, effect: 'atkDown' },
+  harden:      { name: 'かたくなる',     type: 'ノーマル', power: 0, effect: 'defUp' },
+  ember:       { name: 'ひのこ',         type: 'ほのお',   power: 40 },
+  flameball:   { name: 'かえんだん',     type: 'ほのお',   power: 60 },
+  watergun:    { name: 'みずでっぽう',   type: 'みず',     power: 40 },
+  bubble:      { name: 'バブルこうせん', type: 'みず',     power: 60 },
+  vinewhip:    { name: 'つるのムチ',     type: 'くさ',     power: 40 },
+  razorleaf:   { name: 'はっぱカッター', type: 'くさ',     power: 55 },
+  shock:       { name: 'でんきショック', type: 'でんき',   power: 40 },
+  rockthrow:   { name: 'いわおとし',     type: 'いわ',     power: 45 },
+  peck:        { name: 'つつく',         type: 'ひこう',   power: 35 },
+  gust:        { name: 'かぜおこし',     type: 'ひこう',   power: 40 },
+  confusion:   { name: 'ねんりき',       type: 'エスパー', power: 50 },
+  poisonspore: { name: 'どくのこな',     type: 'どく',     power: 40 },
+  sludge:      { name: 'ヘドロこうげき', type: 'どく',     power: 55 },
+};
+
+// ---------------- モンスター図鑑 (オリジナル8種) ----------------
+// スプライトは16x16の文字グリッド。palで色を割り当てる。'.'は透明。
+const SPECIES = {
+  hibaguma: {
+    name: 'ヒバグマ', type: 'ほのお', base: { hp: 45, atk: 54, def: 40, spd: 50 },
+    catchRate: 0.4, baseExp: 64,
+    learnset: { 1: ['tackle', 'ember'], 8: ['growl'], 13: ['flameball'] },
+    pal: { k: '#4a2616', o: '#f2862c', O: '#d96a16', c: '#ffd9a0', r: '#e84030', y: '#ffd23e', b: '#26160e' },
+    sprite: [
+      '......rr........',
+      '.....ryyr.......',
+      '..kk..rr...kk...',
+      '.koOk.kk..koOk..',
+      '.kookkkkkkkook..',
+      '..koooooooook...',
+      '.koobooooobook..',
+      '.kooooooooooook.',
+      '.koooocbbcoook..',
+      '.kooooccccoook..',
+      '..koooooooook...',
+      '.koooooooooook..',
+      '.kooooccccoook..',
+      '..kOkooookOk....',
+      '..kk......kk....',
+      '................',
+    ],
+  },
+  shizukun: {
+    name: 'シズクン', type: 'みず', base: { hp: 50, atk: 46, def: 48, spd: 42 },
+    catchRate: 0.4, baseExp: 63,
+    learnset: { 1: ['tackle', 'watergun'], 8: ['harden'], 13: ['bubble'] },
+    pal: { k: '#1c3a6e', u: '#58a8f8', U: '#3a80d8', w: '#cfeaff', b: '#10204a' },
+    sprite: [
+      '.......k........',
+      '......kuk.......',
+      '......kuk.......',
+      '.....kuuuk......',
+      '....kuuuuuk.....',
+      '...kuuuuuuuk....',
+      '..kuuuuuuuuuk...',
+      '..kuwuuuuuwuk...',
+      '.kuubuuuuubuuk..',
+      '.kuuuuuuuuuuuk..',
+      '.kuuuubbuuuuuk..',
+      '.kuwuuuuuuuwuk..',
+      '..kuuuuuuuuuk...',
+      '..kUuuuuuuuUk...',
+      '...kkUUUUUkk....',
+      '.....kkkkk......',
+    ],
+  },
+  kusausa: {
+    name: 'クサウサ', type: 'くさ', base: { hp: 46, atk: 49, def: 45, spd: 55 },
+    catchRate: 0.4, baseExp: 63,
+    learnset: { 1: ['tackle', 'vinewhip'], 8: ['growl'], 13: ['razorleaf'] },
+    pal: { k: '#1e4a1e', g: '#7ed058', G: '#4ea83a', c: '#eaffd0', p: '#ff9bb0', b: '#142e14' },
+    sprite: [
+      '..kg......gk....',
+      '.kgGk....kGgk...',
+      '.kgGk....kGgk...',
+      '.kgGk....kGgk...',
+      '..kgk....kgk....',
+      '..kggkkkkggk....',
+      '.kggggggggggk...',
+      '.kgbggggggbgk...',
+      '.kggggggggggk...',
+      '.kgggcppcgggk...',
+      '..kggccccggk....',
+      '.kggggggggggk...',
+      '.kgcggggggcgk...',
+      '.kgcggggggcgk...',
+      '..kggk..kggk....',
+      '...kk....kk.....',
+    ],
+  },
+  birimushi: {
+    name: 'ビリムシ', type: 'でんき', base: { hp: 38, atk: 45, def: 35, spd: 60 },
+    catchRate: 0.6, baseExp: 55,
+    learnset: { 1: ['tackle', 'shock'], 9: ['harden'] },
+    pal: { k: '#5a4a10', y: '#f8e048', Y: '#d8b820', b: '#2e260a', w: '#fffbe0' },
+    sprite: [
+      '...k........k...',
+      '....k......k....',
+      '...kykkkkkkyk...',
+      '..kyyyyyyyyyyk..',
+      '.kyybyyyyyybyyk.',
+      '.kyyyyyyyyyyyyk.',
+      '..kyyyykkyyyyk..',
+      '...kkYYYYYYkk...',
+      '..kYYyyYYyyYYk..',
+      '..kYyyyyyyyyYk..',
+      '...kYYyyyyYYk...',
+      '..kYyyyyyyyyYk..',
+      '..kYYyyyyyyYYk..',
+      '...kkYYYYYYkk...',
+      '..k..k....k..k..',
+      '................',
+    ],
+  },
+  iwakoro: {
+    name: 'イワコロ', type: 'いわ', base: { hp: 48, atk: 50, def: 60, spd: 25 },
+    catchRate: 0.6, baseExp: 58,
+    learnset: { 1: ['tackle', 'rockthrow'], 7: ['harden'] },
+    pal: { k: '#3a3430', s: '#a89888', S: '#80706a', w: '#d8ccc0', b: '#201c18' },
+    sprite: [
+      '................',
+      '....kkkkkkkk....',
+      '...kssssssssk...',
+      '..kssSssssSssk..',
+      '.kssssssssssssk.',
+      '.ksbssssssssbsk.',
+      '.kssssssssssssk.',
+      '.kssSskkkksSssk.',
+      '.kssssssssssssk.',
+      '.kswsssssssswsk.',
+      '.kssssSSssssssk.',
+      '..kssssssssssk..',
+      '..kSssssssssSk..',
+      '...kSSssssSSk...',
+      '....kkkkkkkk....',
+      '................',
+    ],
+  },
+  kazeppo: {
+    name: 'カゼッポ', type: 'ひこう', base: { hp: 40, atk: 45, def: 38, spd: 65 },
+    catchRate: 0.6, baseExp: 56,
+    learnset: { 1: ['peck', 'gust'] },
+    pal: { k: '#2a4a5a', c: '#9adcf0', C: '#62b8d8', w: '#f0fbff', o: '#f8a030', b: '#14282e' },
+    sprite: [
+      '......kkk.......',
+      '.....kcccK......',
+      '....kccccck.....',
+      '....kcbcccck....',
+      '...kccccccck....',
+      '..kooccccccck...',
+      '...kkcccccccck..',
+      '..kccccccwccck..',
+      '.kcCcccccwwcck..',
+      '.kcCCccccccck...',
+      '.kccCCccccck....',
+      '..kccccccck.....',
+      '...kccccck......',
+      '....kccck.......',
+      '....koook.......',
+      '...k.k.k........',
+    ],
+  },
+  dokudake: {
+    name: 'ドクダケ', type: 'どく', base: { hp: 45, atk: 48, def: 50, spd: 30 },
+    catchRate: 0.6, baseExp: 57,
+    learnset: { 1: ['tackle', 'poisonspore'], 12: ['sludge'] },
+    pal: { k: '#3a1a4a', p: '#b060d0', P: '#8840a8', w: '#f0e0ff', c: '#e8d8b0', b: '#1e0e28' },
+    sprite: [
+      '.....kkkkkk.....',
+      '...kkppppppkk...',
+      '..kpppwppppppk..',
+      '.kppppppppwpppk.',
+      '.kpwpppPPpppppk.',
+      '.kpppPPppppwppk.',
+      '.kppppppppppppk.',
+      '..kPPpppppppPk..',
+      '...kkkkkkkkkk...',
+      '....kcccccck....',
+      '....kcbccbck....',
+      '....kcccccck....',
+      '....kccccck.....',
+      '...kccccccck....',
+      '...kkkkkkkkk....',
+      '................',
+    ],
+  },
+  yumeneko: {
+    name: 'ユメネコ', type: 'エスパー', base: { hp: 42, atk: 50, def: 40, spd: 58 },
+    catchRate: 0.35, baseExp: 70,
+    learnset: { 1: ['scratch', 'confusion'] },
+    pal: { k: '#3a2a5a', m: '#c0a0f0', M: '#9878d0', w: '#f4eeff', b: '#1e1432', p: '#ff9bd0' },
+    sprite: [
+      '..k.........k...',
+      '.kmk.......kmk..',
+      '.kmmk.....kmmk..',
+      '.kmpmkkkkkmpmk..',
+      '.kmmmmmmmmmmmk..',
+      '.kmbmmmmmmbmmk..',
+      '.kmmmmmmmmmmmk..',
+      '..kmmwkkwmmmk...',
+      '...kmmmmmmmk....',
+      '..kmmmmmmmmmk...',
+      '.kmmMmmmmmMmmk..',
+      '.kmmmmmmmmmmmk..',
+      '..kmmmmmmmmmk..k',
+      '..kmMk..kMmk..km',
+      '...kk....kk...km',
+      '...........kkmk.',
+    ],
+  },
+};
+const STARTERS = ['hibaguma', 'shizukun', 'kusausa'];
+const ENCOUNTERS = [
+  { sid: 'birimushi', w: 25, min: 2, max: 4 },
+  { sid: 'kazeppo',   w: 25, min: 2, max: 4 },
+  { sid: 'iwakoro',   w: 20, min: 2, max: 5 },
+  { sid: 'dokudake',  w: 20, min: 2, max: 5 },
+  { sid: 'yumeneko',  w: 10, min: 3, max: 5 },
+];
+
+// ---------------- プレイヤー/NPCスプライト ----------------
+const HUMAN_SPRITES = {
+  down: [
+    '....kkkkkkkk....',
+    '...kHHHHHHHHk...',
+    '..kHHHHHHHHHHk..',
+    '..kHHHHHHHHHHk..',
+    '..kssssssssssk..',
+    '..ksbssssbsssk..',
+    '..kssssssssssk..',
+    '...kssssssssk...',
+    '...kuuuuuuuuk...',
+    '..kuuuuuuuuuuk..',
+    '..ksuuuuuuuusk..',
+    '..kuuuuuuuuuuk..',
+    '...knnnnnnnnk...',
+    '...knnk..knnk...',
+    '...kBBk..kBBk...',
+    '....kk....kk....',
+  ],
+  up: [
+    '....kkkkkkkk....',
+    '...kHHHHHHHHk...',
+    '..kHHHHHHHHHHk..',
+    '..kHHHHHHHHHHk..',
+    '..kHHHHHHHHHHk..',
+    '..kHHHHHHHHHHk..',
+    '..kssssssssssk..',
+    '...kssssssssk...',
+    '...kuuuuuuuuk...',
+    '..kuuuuuuuuuuk..',
+    '..ksuuuuuuuusk..',
+    '..kuuuuuuuuuuk..',
+    '...knnnnnnnnk...',
+    '...knnk..knnk...',
+    '...kBBk..kBBk...',
+    '....kk....kk....',
+  ],
+  side: [
+    '....kkkkkkkk....',
+    '...kHHHHHHHHk...',
+    '..kHHHHHHHHHHk..',
+    '..kHHHHHHHHHHk..',
+    '..kssssssssssk..',
+    '..kssssssbsssk..',
+    '..kssssssssssk..',
+    '...kssssssssk...',
+    '...kuuuuuuuuk...',
+    '..kuuuuuuuuusk..',
+    '..kuuuuuuuuuuk..',
+    '..kuuuuuuuuuuk..',
+    '...knnnnnnnnk...',
+    '...knnnnnnnk....',
+    '...kBBBkkBBk....',
+    '....kkk..kk.....',
+  ],
+};
+const PLAYER_PAL = { k: '#2a2030', H: '#e84040', s: '#ffd0a8', b: '#222', u: '#3870d8', n: '#28386a', B: '#6a4a2a' };
+const NPC_PAL_A  = { k: '#2a2030', H: '#6a4a2a', s: '#ffd0a8', b: '#222', u: '#48a858', n: '#4a3a2a', B: '#3a3a3a' };
+const NPC_PAL_B  = { k: '#2a2030', H: '#e8a830', s: '#ffd0a8', b: '#222', u: '#c05898', n: '#5a2a4a', B: '#3a3a3a' };
+
+// ---------------- マップ ----------------
+// t=木 .=草地 T=草むら w=水 p=道 f=花 m=屋根 u=壁 C=回復センター D=民家 s=看板
+const MAP = [
+  'tttttttttttttttttttttttttttt',
+  'tTTTTT...ttt...TTTTTT.wwwwwt',
+  'tTTTTT...ttt...TTTTTT.wwwwwt',
+  'tTTTTT.........TTTTTT..wwwwt',
+  't......................wwwwt',
+  't.f..tt....TTTT....f....wwwt',
+  't....tt....TTTT.........wwwt',
+  't....tt.....pp.............t',
+  'ts...........pp....f.......t',
+  't............pp............t',
+  't....f.......pp.......f....t',
+  't............pp............t',
+  't...mmm......pp......mmm...t',
+  't...uCu......pp......uDu...t',
+  't............pp............t',
+  't..ppppppppppppppppppppp...t',
+  't............pp.........s..t',
+  't.f..........pp.......f....t',
+  't............pp............t',
+  't......wwww..pp....tt......t',
+  't......wwww................t',
+  'tttttttttttttttttttttttttttt',
+];
+const MAP_W = MAP[0].length, MAP_H = MAP.length;
+function tileAt(x, y) {
+  if (x < 0 || y < 0 || x >= MAP_W || y >= MAP_H) return 't';
+  return MAP[y].charAt(x) || 't';
+}
+const SOLID = new Set(['t', 'w', 'm', 'u', 'C', 'D', 's']);
+
+const NPCS = [
+  { x: 16, y: 16, pal: NPC_PAL_A, name: 'おじさん',
+    lines: ['このまちには かいふくセンターが あるんじゃ。', 'あかい じゅうじの たてものに はいると モンスターを かいふくしてくれるぞい。'] },
+  { x: 12, y: 9, pal: NPC_PAL_B, name: 'おねえさん', gift: true,
+    lines: ['きたの くさむらには やせいの モンスターが いっぱいいるよ！'],
+    giftLines: ['はじめてなのね？ じゃあ これをあげる！', 'モンスターカプセルを 5こ てにいれた！', 'よわらせてから カプセルを なげると つかまえやすいよ！'] },
+];
+
+// ---------------- モンスター生成・計算 ----------------
+function calcMaxHp(base, lv) { return Math.floor(base.hp * 2 * lv / 100) + lv + 10; }
+function calcStat(b, lv) { return Math.floor(b * 2 * lv / 100) + 5; }
+function movesForLevel(sid, lv) {
+  const ls = SPECIES[sid].learnset;
+  let moves = [];
+  Object.keys(ls).map(Number).sort((a, b) => a - b).forEach(l => {
+    if (l <= lv) moves = moves.concat(ls[l]);
+  });
+  return moves.slice(-4);
+}
+function makeMonster(sid, lv) {
+  const sp = SPECIES[sid];
+  const m = {
+    sid, name: sp.name, level: lv, exp: lv * lv * lv,
+    maxHp: calcMaxHp(sp.base, lv), hp: 0,
+    atk: calcStat(sp.base.atk, lv), def: calcStat(sp.base.def, lv), spd: calcStat(sp.base.spd, lv),
+    moves: movesForLevel(sid, lv),
+  };
+  m.hp = m.maxHp;
+  return m;
+}
+function recalcStats(m) {
+  const sp = SPECIES[m.sid];
+  const oldMax = m.maxHp;
+  m.maxHp = calcMaxHp(sp.base, m.level);
+  m.hp = Math.min(m.maxHp, m.hp + (m.maxHp - oldMax));
+  m.atk = calcStat(sp.base.atk, m.level);
+  m.def = calcStat(sp.base.def, m.level);
+  m.spd = calcStat(sp.base.spd, m.level);
+}
+function expForLevel(lv) { return lv * lv * lv; }
+// 経験値を加算し、おきたことのメッセージ配列を返す
+function addExp(m, amount) {
+  const msgs = [m.name + 'は ' + amount + 'の けいけんちを もらった！'];
+  m.exp += amount;
+  while (m.level < 50 && m.exp >= expForLevel(m.level + 1)) {
+    m.level++;
+    recalcStats(m);
+    msgs.push({ t: m.name + 'は レベル' + m.level + 'に あがった！', sound: 'level' });
+    const learned = SPECIES[m.sid].learnset[m.level];
+    if (learned) learned.forEach(mv => {
+      if (m.moves.includes(mv)) return;
+      if (m.moves.length >= 4) {
+        const old = m.moves.shift();
+        msgs.push(m.name + 'は ' + MOVES[old].name + 'を わすれて…');
+      }
+      m.moves.push(mv);
+      msgs.push(m.name + 'は ' + MOVES[mv].name + 'を おぼえた！');
+    });
+  }
+  return msgs;
+}
+function calcDamage(atkMon, defMon, move, atkMul, defMul) {
+  const power = move.power;
+  const a = atkMon.atk * atkMul, d = Math.max(1, defMon.def * defMul);
+  let dmg = Math.floor(Math.floor(Math.floor(2 * atkMon.level / 5 + 2) * power * a / d) / 50) + 2;
+  const stab = SPECIES[atkMon.sid].type === move.type ? 1.5 : 1;
+  const eff = typeEff(move.type, SPECIES[defMon.sid].type);
+  dmg = Math.floor(dmg * stab * eff * (0.85 + Math.random() * 0.15));
+  return { dmg: Math.max(1, dmg), eff };
+}
+
+// ---------------- ゲーム状態 ----------------
+let state = 'title';   // title / starter / world / dialog / menu / party / stats / bag / battle
+let frame = 0;
+const player = { x: 14, y: 16, dir: 'down', moving: false, prog: 0, tx: 14, ty: 16 };
+let party = [];
+let box = [];
+let items = { capsule: 5, potion: 3 };
+let flags = {};
+let bumpCooldown = 0;
+
+// ダイアログ
+let dialog = null; // {lines:[], idx, chars, onDone, returnState}
+function say(lines, onDone, returnState) {
+  if (typeof lines === 'string') lines = [lines];
+  dialog = { lines, idx: 0, chars: 0, onDone: onDone || null, returnState: returnState || 'world' };
+  state = 'dialog';
+}
+
+// メニュー類
+let menu = { idx: 0 };
+let partyUI = { idx: 0, mode: 'menu', sub: -1, statsOf: null }; // mode: menu(フィールド) / battle / potion
+let bagUI = { idx: 0 };
+let starterUI = { idx: 0 };
+let titleUI = { idx: 0 };
+
+// バトル
+let battle = null;
+
+// ---------------- セーブ ----------------
+const SAVE_KEY = 'monster-quest-save';
+function saveGame() {
+  localStorage.setItem(SAVE_KEY, JSON.stringify({ party, box, items, flags, x: player.x, y: player.y }));
+}
+function loadGame() {
+  const raw = localStorage.getItem(SAVE_KEY);
+  if (!raw) return false;
+  try {
+    const d = JSON.parse(raw);
+    party = d.party; box = d.box || []; items = d.items; flags = d.flags || {};
+    player.x = player.tx = d.x; player.y = player.ty = d.y;
+    return true;
+  } catch (e) { return false; }
+}
+
+// ---------------- 描画ヘルパー ----------------
+function drawSpriteGrid(rows, pal, x, y, scale, flip) {
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    for (let c = 0; c < 16; c++) {
+      const ch = row.charAt(flip ? 15 - c : c);
+      if (!ch || ch === '.') continue;
+      const col = pal[ch];
+      if (!col) continue;
+      ctx.fillStyle = col;
+      ctx.fillRect(x + c * scale, y + r * scale, scale, scale);
+    }
+  }
+}
+function box9(x, y, w, h) {
+  ctx.fillStyle = '#f8f8f0';
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = '#30305a'; ctx.lineWidth = 3;
+  ctx.strokeRect(x + 2, y + 2, w - 4, h - 4);
+  ctx.strokeStyle = '#8888c0'; ctx.lineWidth = 1;
+  ctx.strokeRect(x + 5, y + 5, w - 10, h - 10);
+}
+function text(s, x, y, size, color) {
+  ctx.font = 'bold ' + (size || 14) + 'px monospace';
+  ctx.fillStyle = color || '#222';
+  ctx.textBaseline = 'top';
+  ctx.fillText(s, x, y);
+}
+function hpBar(x, y, w, hp, maxHp) {
+  const r = Math.max(0, hp / maxHp);
+  ctx.fillStyle = '#444'; ctx.fillRect(x - 1, y - 1, w + 2, 8);
+  ctx.fillStyle = '#222'; ctx.fillRect(x, y, w, 6);
+  ctx.fillStyle = r > 0.5 ? '#58d858' : r > 0.2 ? '#f8c030' : '#f05858';
+  ctx.fillRect(x, y, Math.floor(w * r), 6);
+}
+function cursor(x, y) {
+  ctx.fillStyle = '#d83030';
+  ctx.beginPath();
+  ctx.moveTo(x, y); ctx.lineTo(x + 9, y + 5); ctx.lineTo(x, y + 10);
+  ctx.fill();
+}
+
+// ---------------- タイル描画 ----------------
+function drawTile(t, sx, sy, wx, wy) {
+  switch (t) {
+    case '.': case 'f': {
+      ctx.fillStyle = '#8ed060'; ctx.fillRect(sx, sy, TILE, TILE);
+      ctx.fillStyle = '#7cc04e';
+      if ((wx * 7 + wy * 13) % 3 === 0) { ctx.fillRect(sx + 6, sy + 8, 4, 4); ctx.fillRect(sx + 20, sy + 22, 4, 4); }
+      if (t === 'f') {
+        const fc = (wx + wy) % 2 === 0 ? '#f06070' : '#f8e060';
+        ctx.fillStyle = fc;
+        ctx.fillRect(sx + 8, sy + 8, 6, 6); ctx.fillRect(sx + 20, sy + 18, 6, 6);
+        ctx.fillStyle = '#fff'; ctx.fillRect(sx + 10, sy + 10, 2, 2); ctx.fillRect(sx + 22, sy + 20, 2, 2);
+      }
+      break;
+    }
+    case 'T': {
+      ctx.fillStyle = '#8ed060'; ctx.fillRect(sx, sy, TILE, TILE);
+      ctx.fillStyle = '#48a040';
+      for (let i = 0; i < 4; i++) {
+        const gx = sx + 2 + i * 8;
+        ctx.fillRect(gx, sy + 10, 4, 20);
+        ctx.fillRect(gx + 2, sy + 4, 2, 8);
+      }
+      ctx.fillStyle = '#3a8834';
+      for (let i = 0; i < 4; i++) ctx.fillRect(sx + 4 + i * 8, sy + 18, 4, 14);
+      break;
+    }
+    case 't': {
+      ctx.fillStyle = '#8ed060'; ctx.fillRect(sx, sy, TILE, TILE);
+      ctx.fillStyle = '#6a4a2a'; ctx.fillRect(sx + 12, sy + 20, 8, 10);
+      ctx.fillStyle = '#2e7030'; ctx.fillRect(sx + 2, sy + 2, 28, 22);
+      ctx.fillStyle = '#3f9040'; ctx.fillRect(sx + 4, sy + 4, 24, 10);
+      ctx.fillStyle = '#256028'; ctx.fillRect(sx + 4, sy + 18, 24, 4);
+      break;
+    }
+    case 'w': {
+      ctx.fillStyle = '#4890e0'; ctx.fillRect(sx, sy, TILE, TILE);
+      ctx.fillStyle = '#70b0f0';
+      const ph = Math.floor(frame / 30) % 2;
+      ctx.fillRect(sx + 4 + ph * 4, sy + 8, 10, 3);
+      ctx.fillRect(sx + 16 - ph * 4, sy + 22, 10, 3);
+      break;
+    }
+    case 'p': {
+      ctx.fillStyle = '#e0c890'; ctx.fillRect(sx, sy, TILE, TILE);
+      ctx.fillStyle = '#d0b878';
+      if ((wx * 5 + wy * 11) % 4 === 0) ctx.fillRect(sx + 8, sy + 12, 5, 4);
+      break;
+    }
+    case 'm': {
+      ctx.fillStyle = '#c04838'; ctx.fillRect(sx, sy, TILE, TILE);
+      ctx.fillStyle = '#a83828'; ctx.fillRect(sx, sy + 12, TILE, 4); ctx.fillRect(sx, sy + 26, TILE, 4);
+      break;
+    }
+    case 'u': {
+      ctx.fillStyle = '#e8e0d0'; ctx.fillRect(sx, sy, TILE, TILE);
+      ctx.fillStyle = '#c8c0b0'; ctx.fillRect(sx, sy + 14, TILE, 2);
+      ctx.fillStyle = '#88a8c8'; ctx.fillRect(sx + 8, sy + 4, 16, 8);
+      break;
+    }
+    case 'C': {
+      ctx.fillStyle = '#e8e0d0'; ctx.fillRect(sx, sy, TILE, TILE);
+      ctx.fillStyle = '#5a4a3a'; ctx.fillRect(sx + 6, sy + 10, 20, 22);
+      ctx.fillStyle = '#f05050';
+      ctx.fillRect(sx + 13, sy + 0, 6, 10); ctx.fillRect(sx + 11, sy + 2, 10, 6);
+      break;
+    }
+    case 'D': {
+      ctx.fillStyle = '#e8e0d0'; ctx.fillRect(sx, sy, TILE, TILE);
+      ctx.fillStyle = '#8a6a3a'; ctx.fillRect(sx + 6, sy + 8, 20, 24);
+      ctx.fillStyle = '#5a4424'; ctx.fillRect(sx + 8, sy + 10, 16, 20);
+      break;
+    }
+    case 's': {
+      ctx.fillStyle = '#8ed060'; ctx.fillRect(sx, sy, TILE, TILE);
+      ctx.fillStyle = '#6a4a2a'; ctx.fillRect(sx + 14, sy + 16, 4, 14);
+      ctx.fillStyle = '#c8a060'; ctx.fillRect(sx + 4, sy + 4, 24, 14);
+      ctx.fillStyle = '#8a6a3a'; ctx.fillRect(sx + 7, sy + 8, 18, 2); ctx.fillRect(sx + 7, sy + 12, 12, 2);
+      break;
+    }
+  }
+}
+
+// ---------------- ワールド描画 ----------------
+function camPos() {
+  let px = player.x, py = player.y;
+  if (player.moving) {
+    const d = dirVec(player.dir);
+    px = player.x + d.x * player.prog;
+    py = player.y + d.y * player.prog;
+  }
+  let cx = px - (VIEW_W - 1) / 2;
+  let cy = py - (VIEW_H - 1) / 2;
+  cx = Math.max(0, Math.min(MAP_W - VIEW_W, cx));
+  cy = Math.max(0, Math.min(MAP_H - VIEW_H, cy));
+  return { cx, cy };
+}
+function dirVec(d) {
+  return { up: { x: 0, y: -1 }, down: { x: 0, y: 1 }, left: { x: -1, y: 0 }, right: { x: 1, y: 0 } }[d];
+}
+function drawWorld() {
+  const { cx, cy } = camPos();
+  const x0 = Math.floor(cx), y0 = Math.floor(cy);
+  for (let ty = y0; ty <= y0 + VIEW_H; ty++) {
+    for (let tx = x0; tx <= x0 + VIEW_W; tx++) {
+      drawTile(tileAt(tx, ty), Math.round((tx - cx) * TILE), Math.round((ty - cy) * TILE), tx, ty);
+    }
+  }
+  // NPC
+  NPCS.forEach(n => {
+    const sx = Math.round((n.x - cx) * TILE), sy = Math.round((n.y - cy) * TILE);
+    drawSpriteGrid(HUMAN_SPRITES.down, n.pal, sx, sy - 6, 2, false);
+  });
+  // プレイヤー
+  let px = player.x, py = player.y;
+  if (player.moving) {
+    const d = dirVec(player.dir);
+    px += d.x * player.prog; py += d.y * player.prog;
+  }
+  const sx = Math.round((px - cx) * TILE), sy = Math.round((py - cy) * TILE);
+  const bob = player.moving && Math.floor(player.prog * 4) % 2 === 1 ? -2 : 0;
+  const spr = player.dir === 'up' ? HUMAN_SPRITES.up : player.dir === 'down' ? HUMAN_SPRITES.down : HUMAN_SPRITES.side;
+  drawSpriteGrid(spr, PLAYER_PAL, sx, sy - 6 + bob, 2, player.dir === 'left');
+}
+
+// ---------------- ワールド更新 ----------------
+function passable(x, y) {
+  if (SOLID.has(tileAt(x, y))) return false;
+  if (NPCS.some(n => n.x === x && n.y === y)) return false;
+  return true;
+}
+function updateWorld() {
+  if (bumpCooldown > 0) bumpCooldown--;
+  if (player.moving) {
+    player.prog += 0.125;
+    if (player.prog >= 1) {
+      const d = dirVec(player.dir);
+      player.x += d.x; player.y += d.y;
+      player.moving = false; player.prog = 0;
+      // エンカウント判定
+      if (tileAt(player.x, player.y) === 'T' && Math.random() < 0.13) {
+        startWildBattle();
+        return;
+      }
+    }
+    return;
+  }
+  // キー入力処理
+  let k;
+  while ((k = popKey())) {
+    if (k === 'A') { interact(); return; }
+    if (k === 'B') { sndOk(); state = 'menu'; menu.idx = 0; return; }
+  }
+  const dirs = ['up', 'down', 'left', 'right'];
+  for (const d of dirs) {
+    if (held[d]) {
+      player.dir = d;
+      const v = dirVec(d);
+      const nx = player.x + v.x, ny = player.y + v.y;
+      if (passable(nx, ny)) {
+        player.moving = true; player.prog = 0;
+      } else {
+        // ぶつかったタイルのトリガー
+        const t = tileAt(nx, ny);
+        if (t === 'C' && bumpCooldown === 0) { bumpCooldown = 40; healCenter(); }
+      }
+      break;
+    }
+  }
+}
+function interact() {
+  const v = dirVec(player.dir);
+  const fx = player.x + v.x, fy = player.y + v.y;
+  const npc = NPCS.find(n => n.x === fx && n.y === fy);
+  if (npc) {
+    sndOk();
+    if (npc.gift && !flags.gotCapsules) {
+      flags.gotCapsules = true;
+      items.capsule += 5;
+      say(npc.giftLines);
+    } else {
+      say(npc.lines);
+    }
+    return;
+  }
+  const t = tileAt(fx, fy);
+  if (t === 's') {
+    sndOk();
+    say(fy < 10 ? ['↑ 1ばんどうろ', 'くさむらに ちゅうい！'] : ['ここは モンタウン', 'ちいさくても げんきな まち']);
+  } else if (t === 'D') {
+    sndOk();
+    say('…るすのようだ。');
+  } else if (t === 'C') {
+    healCenter();
+  }
+}
+function healCenter() {
+  sndHeal();
+  say(['いらっしゃいませ！ かいふくセンターです。', 'モンスターを げんきに しますね。 …', 'はい！ みんな ぜんかいふく しました！ またどうぞ！'], () => {
+    party.forEach(m => { m.hp = m.maxHp; });
+  });
+  party.forEach(m => { m.hp = m.maxHp; });
+}
+
+// ---------------- バトル ----------------
+function pickEncounter() {
+  const total = ENCOUNTERS.reduce((s, e) => s + e.w, 0);
+  let r = Math.random() * total;
+  for (const e of ENCOUNTERS) {
+    r -= e.w;
+    if (r <= 0) {
+      const lv = e.min + Math.floor(Math.random() * (e.max - e.min + 1));
+      return makeMonster(e.sid, lv);
+    }
+  }
+  return makeMonster('birimushi', 3);
+}
+function firstAliveIdx() { return party.findIndex(m => m.hp > 0); }
+function startWildBattle(forced) {
+  const wild = forced || pickEncounter();
+  battle = {
+    wild, myIdx: firstAliveIdx(),
+    phase: 'msg', queue: [], qi: 0, chars: 0,
+    sel: 0, moveSel: 0,
+    mulAtkMe: 1, mulDefMe: 1, mulAtkFoe: 1, mulDefFoe: 1,
+    after: null, shake: 0, flashFoe: 0, flashMe: 0,
+  };
+  pushMsg('あ！ やせいの ' + wild.name + 'が とびだしてきた！');
+  pushMsg('ゆけっ！ ' + party[battle.myIdx].name + '！');
+  battle.after = toMenu;
+  state = 'battle';
+  sndHit();
+}
+function myMon() { return party[battle.myIdx]; }
+function pushMsg(t) { battle.queue.push(typeof t === 'string' ? { t } : t); }
+function pushFn(f) { battle.queue.push({ f }); }
+function toMenu() { battle.phase = 'menu'; battle.sel = 0; }
+function runQueue(after) {
+  battle.after = after || toMenu;
+  battle.phase = 'msg'; battle.qi = 0; battle.chars = 0;
+  stepQueue();
+}
+function stepQueue() {
+  // 関数アイテムを実行しつつ、次のテキストで止まる
+  while (battle.qi < battle.queue.length && battle.queue[battle.qi].f) {
+    battle.queue[battle.qi].f();
+    battle.qi++;
+  }
+  battle.chars = 0;
+}
+function advanceQueue() {
+  battle.qi++;
+  stepQueue();
+  if (battle.qi >= battle.queue.length) {
+    battle.queue = []; battle.qi = 0;
+    const a = battle.after;
+    battle.after = null;
+    if (a) a();
+  }
+}
+
+function attackEvents(attacker, defender, moveId, isMine) {
+  const move = MOVES[moveId];
+  pushMsg(attacker.name + 'の ' + move.name + '！');
+  if (move.effect === 'atkDown') {
+    pushFn(() => { if (isMine) battle.mulAtkFoe *= 0.8; else battle.mulAtkMe *= 0.8; });
+    pushMsg(defender.name + 'の こうげきが さがった！');
+    return;
+  }
+  if (move.effect === 'defUp') {
+    pushFn(() => { if (isMine) battle.mulDefMe *= 1.3; else battle.mulDefFoe *= 1.3; });
+    pushMsg(attacker.name + 'の ぼうぎょが あがった！');
+    return;
+  }
+  pushFn(() => {
+    const atkMul = isMine ? battle.mulAtkMe : battle.mulAtkFoe;
+    const defMul = isMine ? battle.mulDefFoe : battle.mulDefMe;
+    const { dmg, eff } = calcDamage(attacker, defender, move, atkMul, defMul);
+    defender.hp = Math.max(0, defender.hp - dmg);
+    battle._lastEff = eff;
+    if (isMine) battle.flashFoe = 12; else { battle.flashMe = 12; battle.shake = 10; }
+    sndHit();
+  });
+  pushFn(() => {
+    const eff = battle._lastEff;
+    if (eff > 1) pushLater('こうかは ばつぐんだ！');
+    else if (eff < 1) pushLater('こうかは いまひとつのようだ…');
+  });
+}
+// pushFnの中から動的にメッセージを足す(現在位置の直後に挿入)
+function pushLater(t) {
+  battle.queue.splice(battle.qi + 1, 0, { t });
+}
+
+function doTurn(myMoveId) {
+  battle.queue = []; battle.qi = 0;
+  const me = myMon(), foe = battle.wild;
+  const foeMoveId = foe.moves[Math.floor(Math.random() * foe.moves.length)];
+  const meFirst = me.spd >= foe.spd;
+  const order = meFirst
+    ? [[me, foe, myMoveId, true], [foe, me, foeMoveId, false]]
+    : [[foe, me, foeMoveId, false], [me, foe, myMoveId, true]];
+  attackEvents(order[0][0], order[0][1], order[0][2], order[0][3]);
+  pushFn(() => { checkFaint(); });
+  pushFn(() => {
+    if (battle.wild.hp > 0 && myMon().hp > 0) {
+      const o = order[1];
+      // 2番手の攻撃イベントを動的に挿入
+      const saved = battle.queue, savedQi = battle.qi;
+      const tail = [];
+      const realPush = (item) => tail.push(item);
+      // 一時的にpush先を切り替えるかわりに直接組み立てる
+      buildAttackInto(tail, o[0], o[1], o[2], o[3]);
+      tail.push({ f: () => { checkFaint(); } });
+      battle.queue.splice(battle.qi + 1, 0, ...tail);
+    }
+  });
+  runQueue(toMenu);
+}
+function buildAttackInto(arr, attacker, defender, moveId, isMine) {
+  const move = MOVES[moveId];
+  arr.push({ t: attacker.name + 'の ' + move.name + '！' });
+  if (move.effect === 'atkDown') {
+    arr.push({ f: () => { if (isMine) battle.mulAtkFoe *= 0.8; else battle.mulAtkMe *= 0.8; } });
+    arr.push({ t: defender.name + 'の こうげきが さがった！' });
+    return;
+  }
+  if (move.effect === 'defUp') {
+    arr.push({ f: () => { if (isMine) battle.mulDefMe *= 1.3; else battle.mulDefFoe *= 1.3; } });
+    arr.push({ t: attacker.name + 'の ぼうぎょが あがった！' });
+    return;
+  }
+  arr.push({ f: () => {
+    const atkMul = isMine ? battle.mulAtkMe : battle.mulAtkFoe;
+    const defMul = isMine ? battle.mulDefFoe : battle.mulDefMe;
+    const { dmg, eff } = calcDamage(attacker, defender, move, atkMul, defMul);
+    defender.hp = Math.max(0, defender.hp - dmg);
+    if (isMine) battle.flashFoe = 12; else { battle.flashMe = 12; battle.shake = 10; }
+    sndHit();
+    if (eff > 1) pushLater('こうかは ばつぐんだ！');
+    else if (eff < 1) pushLater('こうかは いまひとつのようだ…');
+  } });
+}
+function checkFaint() {
+  const me = myMon(), foe = battle.wild;
+  if (foe.hp <= 0) {
+    // 残りのキューを破棄して勝利処理
+    battle.queue.length = battle.qi + 1;
+    pushLater('やせいの ' + foe.name + 'は たおれた！');
+    const expAmt = Math.floor(SPECIES[foe.sid].baseExp * foe.level / 7);
+    const msgs = addExp(me, expAmt);
+    let pos = battle.qi + 2;
+    msgs.forEach(m => {
+      if (typeof m === 'string') battle.queue.splice(pos++, 0, { t: m });
+      else { battle.queue.splice(pos++, 0, { f: () => { if (m.sound === 'level') sndLevel(); } }, { t: m.t }); pos++; }
+    });
+    battle.after = endBattle;
+  } else if (me.hp <= 0) {
+    battle.queue.length = battle.qi + 1;
+    pushLater(me.name + 'は たおれた！');
+    battle.after = () => {
+      if (party.some(m => m.hp > 0)) {
+        battle.phase = 'party'; partyUI.idx = 0; partyUI.mode = 'battleForced';
+      } else {
+        battle.queue = [{ t: 'てもちの モンスターが みんな たおれてしまった！' }, { t: 'めのまえが まっくらに なった…' }];
+        runQueue(() => {
+          party.forEach(m => { m.hp = m.maxHp; });
+          player.x = player.tx = 5; player.y = player.ty = 14; player.dir = 'down';
+          battle = null; state = 'world';
+        });
+      }
+    };
+  }
+}
+function endBattle() {
+  battle = null;
+  state = 'world';
+}
+function tryCapture() {
+  if (items.capsule <= 0) {
+    battle.queue = [{ t: 'モンスターカプセルを もっていない！' }];
+    runQueue(toMenu);
+    return;
+  }
+  items.capsule--;
+  const foe = battle.wild;
+  const rate = SPECIES[foe.sid].catchRate * (1 - 0.65 * foe.hp / foe.maxHp) + 0.1;
+  const success = Math.random() < rate;
+  battle.queue = [{ t: 'モンスターカプセルを なげた！' }];
+  const shakes = success ? 3 : 1 + Math.floor(Math.random() * 2);
+  for (let i = 0; i < shakes; i++) battle.queue.push({ t: '…カプセルが ゆれている…' });
+  if (success) {
+    battle.queue.push({ f: () => sndCatch() });
+    battle.queue.push({ t: 'やったー！ ' + foe.name + 'を つかまえた！' });
+    if (party.length < 6) {
+      battle.queue.push({ f: () => party.push(foe) });
+      battle.queue.push({ t: foe.name + 'は てもちに くわわった！' });
+    } else {
+      battle.queue.push({ f: () => box.push(foe) });
+      battle.queue.push({ t: 'てもちが いっぱいなので ボックスに おくった！' });
+    }
+    runQueue(endBattle);
+  } else {
+    battle.queue.push({ t: 'ああっ！ ' + foe.name + 'は でてきてしまった！' });
+    battle.queue.push({ f: () => {
+      const foeMoveId = foe.moves[Math.floor(Math.random() * foe.moves.length)];
+      const tail = [];
+      buildAttackInto(tail, foe, myMon(), foeMoveId, false);
+      tail.push({ f: () => checkFaint() });
+      battle.queue.splice(battle.qi + 1, 0, ...tail);
+    } });
+    runQueue(toMenu);
+  }
+}
+function tryRun() {
+  const me = myMon(), foe = battle.wild;
+  const chance = Math.max(0.3, Math.min(0.95, 0.5 + (me.spd - foe.spd) / 100));
+  if (Math.random() < chance) {
+    battle.queue = [{ t: 'うまく にげきれた！' }];
+    runQueue(endBattle);
+  } else {
+    battle.queue = [{ t: 'にげられない！' }];
+    battle.queue.push({ f: () => {
+      const foeMoveId = foe.moves[Math.floor(Math.random() * foe.moves.length)];
+      const tail = [];
+      buildAttackInto(tail, foe, me, foeMoveId, false);
+      tail.push({ f: () => checkFaint() });
+      battle.queue.splice(battle.qi + 1, 0, ...tail);
+    } });
+    runQueue(toMenu);
+  }
+}
+function usePotionInBattle(idx) {
+  const m = party[idx];
+  items.potion--;
+  const healed = Math.min(30, m.maxHp - m.hp);
+  m.hp += healed;
+  sndHeal();
+  battle.queue = [{ t: m.name + 'の HPが ' + healed + ' かいふくした！' }];
+  battle.queue.push({ f: () => {
+    const foe = battle.wild;
+    const foeMoveId = foe.moves[Math.floor(Math.random() * foe.moves.length)];
+    const tail = [];
+    buildAttackInto(tail, foe, myMon(), foeMoveId, false);
+    tail.push({ f: () => checkFaint() });
+    battle.queue.splice(battle.qi + 1, 0, ...tail);
+  } });
+  runQueue(toMenu);
+}
+function switchMon(idx, consumesTurn) {
+  const old = battle.myIdx;
+  battle.myIdx = idx;
+  battle.mulAtkMe = 1; battle.mulDefMe = 1;
+  battle.queue = [{ t: 'もどれ！ ' + party[old].name + '！' }, { t: 'ゆけっ！ ' + party[idx].name + '！' }];
+  if (consumesTurn) {
+    battle.queue.push({ f: () => {
+      const foe = battle.wild;
+      const foeMoveId = foe.moves[Math.floor(Math.random() * foe.moves.length)];
+      const tail = [];
+      buildAttackInto(tail, foe, myMon(), foeMoveId, false);
+      tail.push({ f: () => checkFaint() });
+      battle.queue.splice(battle.qi + 1, 0, ...tail);
+    } });
+  }
+  runQueue(toMenu);
+}
+
+// ---------------- バトル更新 ----------------
+function updateBattle() {
+  if (battle.shake > 0) battle.shake--;
+  if (battle.flashFoe > 0) battle.flashFoe--;
+  if (battle.flashMe > 0) battle.flashMe--;
+  let k;
+  while ((k = popKey())) {
+    if (battle.phase === 'msg') {
+      if (k === 'A' || k === 'B') {
+        const item = battle.queue[battle.qi];
+        if (item && item.t && battle.chars < item.t.length) {
+          battle.chars = item.t.length; // 全文表示
+        } else {
+          sndOk();
+          advanceQueue();
+        }
+      }
+    } else if (battle.phase === 'menu') {
+      if (k === 'up') battle.sel = (battle.sel + 2) % 4;
+      else if (k === 'down') battle.sel = (battle.sel + 2) % 4;
+      else if (k === 'left') battle.sel = battle.sel % 2 === 0 ? battle.sel + 1 : battle.sel - 1;
+      else if (k === 'right') battle.sel = battle.sel % 2 === 0 ? battle.sel + 1 : battle.sel - 1;
+      else if (k === 'A') {
+        sndOk();
+        if (battle.sel === 0) { battle.phase = 'moves'; battle.moveSel = 0; }
+        else if (battle.sel === 1) { battle.phase = 'bag'; bagUI.idx = 0; }
+        else if (battle.sel === 2) { battle.phase = 'party'; partyUI.idx = 0; partyUI.mode = 'battle'; }
+        else tryRun();
+      }
+    } else if (battle.phase === 'moves') {
+      const moves = myMon().moves;
+      if (k === 'up') battle.moveSel = (battle.moveSel + moves.length - 1) % moves.length;
+      else if (k === 'down') battle.moveSel = (battle.moveSel + 1) % moves.length;
+      else if (k === 'B') { sndCancel(); toMenu(); }
+      else if (k === 'A') { sndOk(); doTurn(moves[battle.moveSel]); }
+    } else if (battle.phase === 'bag') {
+      const opts = ['capsule', 'potion'];
+      if (k === 'up' || k === 'down') bagUI.idx = 1 - bagUI.idx;
+      else if (k === 'B') { sndCancel(); toMenu(); }
+      else if (k === 'A') {
+        sndOk();
+        if (opts[bagUI.idx] === 'capsule') tryCapture();
+        else {
+          if (items.potion <= 0) { battle.queue = [{ t: 'キズぐすりを もっていない！' }]; runQueue(toMenu); }
+          else { battle.phase = 'party'; partyUI.idx = 0; partyUI.mode = 'battlePotion'; }
+        }
+      }
+    } else if (battle.phase === 'party') {
+      if (k === 'up') partyUI.idx = (partyUI.idx + party.length - 1) % party.length;
+      else if (k === 'down') partyUI.idx = (partyUI.idx + 1) % party.length;
+      else if (k === 'B' && partyUI.mode !== 'battleForced') { sndCancel(); toMenu(); }
+      else if (k === 'A') {
+        const m = party[partyUI.idx];
+        if (partyUI.mode === 'battlePotion') {
+          if (m.hp <= 0) { /* 倒れてる */ }
+          else if (m.hp >= m.maxHp) { /* 満タン */ }
+          else { sndOk(); usePotionInBattle(partyUI.idx); }
+        } else {
+          if (m.hp <= 0 || partyUI.idx === battle.myIdx) { /* 選べない */ }
+          else { sndOk(); switchMon(partyUI.idx, partyUI.mode === 'battle'); }
+        }
+      }
+    }
+  }
+}
+
+// ---------------- バトル描画 ----------------
+function drawBattle() {
+  const W = canvas.width, H = canvas.height;
+  // 背景
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#a8e0f8'); grad.addColorStop(1, '#d8f0c0');
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+  const shakeX = battle.shake > 0 ? (battle.shake % 2 === 0 ? 3 : -3) : 0;
+
+  // 敵の台座とスプライト
+  ctx.fillStyle = '#b0d890';
+  ctx.beginPath(); ctx.ellipse(350, 150, 85, 24, 0, 0, Math.PI * 2); ctx.fill();
+  if (battle.flashFoe % 4 < 2) {
+    const sp = SPECIES[battle.wild.sid];
+    drawSpriteGrid(sp.sprite, sp.pal, 350 - 40 + shakeX * 0, 150 - 88, 5, false);
+  }
+  // 自分の台座とスプライト
+  ctx.fillStyle = '#b0d890';
+  ctx.beginPath(); ctx.ellipse(120, 252, 95, 26, 0, 0, Math.PI * 2); ctx.fill();
+  const me = myMon();
+  if (battle.flashMe % 4 < 2) {
+    const sp = SPECIES[me.sid];
+    drawSpriteGrid(sp.sprite, sp.pal, 120 - 48 + shakeX, 252 - 100, 6, true);
+  }
+
+  // 敵ステータス
+  box9(10, 10, 200, 58);
+  text(battle.wild.name, 22, 20, 14);
+  text('Lv' + battle.wild.level, 158, 20, 13);
+  hpBar(22, 44, 160, battle.wild.hp, battle.wild.maxHp);
+  // タイプ
+  const ft = SPECIES[battle.wild.sid].type;
+  ctx.fillStyle = TYPE_COLOR[ft]; ctx.fillRect(22, 54, 52, 4);
+
+  // 自分ステータス
+  box9(266, 168, 204, 76);
+  text(me.name, 278, 178, 14);
+  text('Lv' + me.level, 416, 178, 13);
+  hpBar(278, 202, 164, me.hp, me.maxHp);
+  text(me.hp + ' / ' + me.maxHp, 278, 214, 12);
+  // EXPバー
+  const cur = expForLevel(me.level), next = expForLevel(me.level + 1);
+  const er = Math.max(0, Math.min(1, (me.exp - cur) / (next - cur)));
+  ctx.fillStyle = '#444'; ctx.fillRect(278, 230, 164, 5);
+  ctx.fillStyle = '#48a8f8'; ctx.fillRect(278, 230, Math.floor(164 * er), 5);
+
+  // 下部ボックス
+  box9(0, H - 96, W, 96);
+  if (battle.phase === 'msg') {
+    const item = battle.queue[battle.qi];
+    if (item && item.t) {
+      if (battle.chars < item.t.length && frame % 2 === 0) battle.chars += 1;
+      text(item.t.slice(0, battle.chars), 20, H - 76, 16);
+      if (battle.chars >= item.t.length && frame % 40 < 25) text('▼', W - 36, H - 32, 16, '#d83030');
+    }
+  } else if (battle.phase === 'menu') {
+    text('どうする？', 20, H - 70, 16);
+    const opts = ['たたかう', 'バッグ', 'なかま', 'にげる'];
+    const px = [250, 370, 250, 370], py = [H - 76, H - 76, H - 42, H - 42];
+    opts.forEach((o, i) => {
+      text(o, px[i], py[i], 15);
+      if (battle.sel === i) cursor(px[i] - 16, py[i] + 2);
+    });
+  } else if (battle.phase === 'moves') {
+    const moves = myMon().moves;
+    moves.forEach((mid, i) => {
+      const mv = MOVES[mid];
+      const x = 36 + (i % 2) * 230, y = H - 76 + Math.floor(i / 2) * 34;
+      text(mv.name, x, y, 15);
+      ctx.fillStyle = TYPE_COLOR[mv.type]; ctx.fillRect(x, y + 18, 46, 4);
+      if (battle.moveSel === i) cursor(x - 16, y + 2);
+    });
+  } else if (battle.phase === 'bag') {
+    text('モンスターカプセル × ' + items.capsule, 50, H - 76, 15);
+    text('キズぐすり × ' + items.potion, 50, H - 42, 15);
+    cursor(30, (bagUI.idx === 0 ? H - 76 : H - 42) + 2);
+  } else if (battle.phase === 'party') {
+    drawPartyOverlay(true);
+  }
+}
+
+// ---------------- パーティ画面 ----------------
+function drawPartyOverlay(inBattle) {
+  const W = canvas.width, H = canvas.height;
+  if (!inBattle) { ctx.fillStyle = '#30305a'; ctx.fillRect(0, 0, W, H); }
+  box9(10, 8, W - 20, H - (inBattle ? 110 : 60));
+  const title = inBattle
+    ? (partyUI.mode === 'battlePotion' ? 'だれに つかう？' : (partyUI.mode === 'battleForced' ? 'つぎは だれに する？' : 'だれに かわる？'))
+    : 'てもちの モンスター';
+  text(title, 28, 20, 15);
+  party.forEach((m, i) => {
+    const y = 44 + i * 36;
+    const sp = SPECIES[m.sid];
+    // ミニアイコン
+    drawSpriteGrid(sp.sprite, sp.pal, 36, y - 2, 2, false);
+    text(m.name, 80, y + 4, 14, m.hp <= 0 ? '#b04040' : '#222');
+    text('Lv' + m.level, 200, y + 4, 13);
+    hpBar(260, y + 8, 110, m.hp, m.maxHp);
+    text(m.hp + '/' + m.maxHp, 382, y + 4, 12);
+    if (inBattle && i === battle.myIdx) text('★', 16, y + 4, 13, '#d8a020');
+    if (partyUI.idx === i) cursor(24, y + 4);
+  });
+}
+function updatePartyField() {
+  let k;
+  while ((k = popKey())) {
+    if (partyUI.mode === 'potion') {
+      if (k === 'up') partyUI.idx = (partyUI.idx + party.length - 1) % party.length;
+      else if (k === 'down') partyUI.idx = (partyUI.idx + 1) % party.length;
+      else if (k === 'B') { sndCancel(); state = 'bag'; }
+      else if (k === 'A') {
+        const m = party[partyUI.idx];
+        if (m.hp > 0 && m.hp < m.maxHp && items.potion > 0) {
+          items.potion--;
+          const healed = Math.min(30, m.maxHp - m.hp);
+          m.hp += healed;
+          sndHeal();
+          say(m.name + 'の HPが ' + healed + ' かいふくした！', null, 'bag');
+        }
+      }
+      continue;
+    }
+    if (partyUI.sub >= 0) {
+      // サブメニュー: せんとうへ / つよさ / もどる
+      if (k === 'up') partyUI.sub = (partyUI.sub + 2) % 3;
+      else if (k === 'down') partyUI.sub = (partyUI.sub + 1) % 3;
+      else if (k === 'B') { sndCancel(); partyUI.sub = -1; }
+      else if (k === 'A') {
+        sndOk();
+        if (partyUI.sub === 0) {
+          const m = party.splice(partyUI.idx, 1)[0];
+          party.unshift(m);
+          partyUI.idx = 0; partyUI.sub = -1;
+        } else if (partyUI.sub === 1) {
+          partyUI.statsOf = party[partyUI.idx];
+          partyUI.sub = -1;
+          state = 'stats';
+        } else partyUI.sub = -1;
+      }
+      continue;
+    }
+    if (k === 'up') partyUI.idx = (partyUI.idx + party.length - 1) % party.length;
+    else if (k === 'down') partyUI.idx = (partyUI.idx + 1) % party.length;
+    else if (k === 'B') { sndCancel(); state = 'menu'; }
+    else if (k === 'A') { sndOk(); partyUI.sub = 0; }
+  }
+}
+function drawPartyField() {
+  drawPartyOverlay(false);
+  if (partyUI.sub >= 0) {
+    box9(310, 240, 150, 100);
+    const opts = ['せんとうへ', 'つよさ', 'もどる'];
+    opts.forEach((o, i) => {
+      text(o, 346, 254 + i * 26, 14);
+      if (partyUI.sub === i) cursor(328, 256 + i * 26);
+    });
+  }
+  text('Aキー:えらぶ  Bキー:もどる', 20, canvas.height - 40, 13, '#cdd2ff');
+}
+function drawStats() {
+  const m = partyUI.statsOf;
+  const sp = SPECIES[m.sid];
+  ctx.fillStyle = '#30305a'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  box9(10, 8, canvas.width - 20, canvas.height - 16);
+  drawSpriteGrid(sp.sprite, sp.pal, 40, 40, 6, false);
+  text(m.name, 180, 40, 20);
+  text('Lv' + m.level, 180, 70, 16);
+  ctx.fillStyle = TYPE_COLOR[sp.type]; ctx.fillRect(240, 72, 60, 14);
+  text(sp.type, 244, 73, 12, '#fff');
+  text('HP    ' + m.hp + ' / ' + m.maxHp, 180, 104, 15);
+  text('こうげき  ' + m.atk, 180, 130, 15);
+  text('ぼうぎょ  ' + m.def, 180, 156, 15);
+  text('すばやさ  ' + m.spd, 180, 182, 15);
+  const next = expForLevel(m.level + 1) - m.exp;
+  text('つぎのレベルまで ' + Math.max(0, next), 180, 208, 13);
+  text('― わざ ―', 60, 220, 14);
+  m.moves.forEach((mid, i) => {
+    const mv = MOVES[mid];
+    text(mv.name, 60, 246 + i * 24, 14);
+    ctx.fillStyle = TYPE_COLOR[mv.type]; ctx.fillRect(220, 250 + i * 24, 46, 10);
+    text(mv.power > 0 ? 'いりょく' + mv.power : 'へんか', 290, 246 + i * 24, 12);
+  });
+  text('Bキー:もどる', 340, canvas.height - 36, 13);
+}
+
+// ---------------- フィールドメニュー/バッグ ----------------
+const MENU_OPTS = ['なかま', 'バッグ', 'セーブ', 'とじる'];
+function updateMenu() {
+  let k;
+  while ((k = popKey())) {
+    if (k === 'up') menu.idx = (menu.idx + MENU_OPTS.length - 1) % MENU_OPTS.length;
+    else if (k === 'down') menu.idx = (menu.idx + 1) % MENU_OPTS.length;
+    else if (k === 'B') { sndCancel(); state = 'world'; }
+    else if (k === 'A') {
+      sndOk();
+      if (menu.idx === 0) { state = 'party'; partyUI.idx = 0; partyUI.mode = 'field'; partyUI.sub = -1; }
+      else if (menu.idx === 1) { state = 'bag'; bagUI.idx = 0; }
+      else if (menu.idx === 2) { saveGame(); say('ぼうけんの きろくを セーブした！'); }
+      else state = 'world';
+    }
+  }
+}
+function drawMenu() {
+  drawWorld();
+  box9(330, 10, 140, 130);
+  MENU_OPTS.forEach((o, i) => {
+    text(o, 368, 26 + i * 28, 15);
+    if (menu.idx === i) cursor(350, 28 + i * 28);
+  });
+}
+function updateBag() {
+  let k;
+  while ((k = popKey())) {
+    if (k === 'up' || k === 'down') bagUI.idx = 1 - bagUI.idx;
+    else if (k === 'B') { sndCancel(); state = 'menu'; }
+    else if (k === 'A') {
+      if (bagUI.idx === 1 && items.potion > 0) {
+        sndOk();
+        state = 'party'; partyUI.idx = 0; partyUI.mode = 'potion';
+      } else if (bagUI.idx === 0) {
+        say('カプセルは バトルちゅうに つかえる！', null, 'bag');
+      }
+    }
+  }
+}
+function drawBag() {
+  drawWorld();
+  box9(80, 100, 320, 120);
+  text('バッグ', 100, 112, 15);
+  text('モンスターカプセル × ' + items.capsule, 130, 142, 15);
+  text('キズぐすり × ' + items.potion, 130, 172, 15);
+  cursor(112, (bagUI.idx === 0 ? 144 : 174));
+}
+
+// ---------------- タイトル/スターター ----------------
+function updateTitle() {
+  let k;
+  const hasSave = !!localStorage.getItem(SAVE_KEY);
+  while ((k = popKey())) {
+    if (k === 'up' || k === 'down') { if (hasSave) titleUI.idx = 1 - titleUI.idx; }
+    else if (k === 'A') {
+      sndOk();
+      if (hasSave && titleUI.idx === 1) {
+        if (loadGame()) { state = 'world'; }
+      } else {
+        state = 'starter'; starterUI.idx = 0;
+      }
+    }
+  }
+}
+function drawTitle() {
+  const W = canvas.width, H = canvas.height;
+  ctx.fillStyle = '#1a1c2c'; ctx.fillRect(0, 0, W, H);
+  // 星空
+  for (let i = 0; i < 40; i++) {
+    const x = (i * 137 + 31) % W, y = (i * 89 + 17) % (H / 2);
+    ctx.fillStyle = (i + Math.floor(frame / 40)) % 5 === 0 ? '#fff' : '#5a62a0';
+    ctx.fillRect(x, y, 2, 2);
+  }
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 38px monospace';
+  ctx.fillStyle = '#f8d030';
+  ctx.fillText('モンスタークエスト', W / 2 + 2, 92);
+  ctx.fillStyle = '#fff';
+  ctx.fillText('モンスタークエスト', W / 2, 88);
+  ctx.font = '13px monospace';
+  ctx.fillStyle = '#8a90c0';
+  ctx.fillText('- オリジナルモンスター RPG -', W / 2, 130);
+  ctx.textAlign = 'left';
+  // スターター3匹をかざる
+  STARTERS.forEach((sid, i) => {
+    const sp = SPECIES[sid];
+    drawSpriteGrid(sp.sprite, sp.pal, 96 + i * 116, 158, 4, false);
+  });
+  const hasSave = !!localStorage.getItem(SAVE_KEY);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 16px monospace';
+  if (hasSave) {
+    ctx.fillStyle = titleUI.idx === 0 ? '#fff' : '#666';
+    ctx.fillText((titleUI.idx === 0 ? '▶ ' : '') + 'はじめから', W / 2, 262);
+    ctx.fillStyle = titleUI.idx === 1 ? '#fff' : '#666';
+    ctx.fillText((titleUI.idx === 1 ? '▶ ' : '') + 'つづきから', W / 2, 290);
+  } else if (frame % 60 < 40) {
+    ctx.fillStyle = '#fff';
+    ctx.fillText('Zキー / Aボタン で スタート', W / 2, 276);
+  }
+  ctx.textAlign = 'left';
+}
+function updateStarter() {
+  let k;
+  while ((k = popKey())) {
+    if (k === 'left') starterUI.idx = (starterUI.idx + 2) % 3;
+    else if (k === 'right') starterUI.idx = (starterUI.idx + 1) % 3;
+    else if (k === 'A') {
+      sndOk();
+      const sid = STARTERS[starterUI.idx];
+      party = [makeMonster(sid, 5)];
+      box = []; items = { capsule: 5, potion: 3 }; flags = {};
+      player.x = player.tx = 14; player.y = player.ty = 16; player.dir = 'down';
+      say([
+        'ようこそ モンスターの せかいへ！',
+        'きみの さいしょの あいぼうは ' + SPECIES[sid].name + 'だね！',
+        'きたの くさむらで モンスターを つかまえて なかまを ふやそう！',
+        'まちの かいふくセンターも わすれずに つかってね。それじゃ いってらっしゃい！',
+      ]);
+    }
+  }
+}
+function drawStarter() {
+  const W = canvas.width, H = canvas.height;
+  ctx.fillStyle = '#30305a'; ctx.fillRect(0, 0, W, H);
+  box9(10, 10, W - 20, 60);
+  text('さいしょの あいぼうを えらんでね！', 30, 30, 16);
+  STARTERS.forEach((sid, i) => {
+    const sp = SPECIES[sid];
+    const x = 36 + i * 148;
+    if (starterUI.idx === i) {
+      ctx.fillStyle = '#f8d030';
+      ctx.fillRect(x - 8, 92, 128, 156);
+    }
+    ctx.fillStyle = '#f8f8f0';
+    ctx.fillRect(x - 4, 96, 120, 148);
+    drawSpriteGrid(sp.sprite, sp.pal, x + 18, 104, 5, false);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 14px monospace'; ctx.fillStyle = '#222';
+    ctx.fillText(sp.name, x + 56, 204);
+    ctx.fillStyle = TYPE_COLOR[sp.type];
+    ctx.fillRect(x + 26, 216, 60, 16);
+    ctx.font = '12px monospace'; ctx.fillStyle = '#fff';
+    ctx.fillText(sp.type, x + 56, 219);
+    ctx.textAlign = 'left';
+  });
+  box9(10, H - 70, W - 20, 60);
+  text('←→ で えらんで Zキー / Aボタン で けってい', 40, H - 48, 14);
+}
+
+// ---------------- ダイアログ ----------------
+function updateDialog() {
+  let k;
+  while ((k = popKey())) {
+    if (k === 'A' || k === 'B') {
+      const line = dialog.lines[dialog.idx];
+      if (dialog.chars < line.length) { dialog.chars = line.length; continue; }
+      sndOk();
+      dialog.idx++;
+      dialog.chars = 0;
+      if (dialog.idx >= dialog.lines.length) {
+        const cb = dialog.onDone, rs = dialog.returnState;
+        dialog = null;
+        state = rs;
+        if (cb) cb();
+        return;
+      }
+    }
+  }
+}
+function drawDialog() {
+  // 背景は遷移元の画面っぽく: ワールドを描く(タイトル直後の会話もworldでOK)
+  drawWorld();
+  const W = canvas.width, H = canvas.height;
+  box9(8, H - 100, W - 16, 92);
+  const line = dialog.lines[dialog.idx];
+  if (dialog.chars < line.length && frame % 2 === 0) dialog.chars++;
+  // 長文折り返し
+  const shown = line.slice(0, dialog.chars);
+  ctx.font = 'bold 15px monospace';
+  const maxW = W - 60;
+  let row = '', rows = [];
+  for (const ch of shown) {
+    if (ctx.measureText(row + ch).width > maxW) { rows.push(row); row = ch; }
+    else row += ch;
+  }
+  rows.push(row);
+  rows.slice(0, 3).forEach((r, i) => text(r, 26, H - 82 + i * 24, 15));
+  if (dialog.chars >= line.length && frame % 40 < 25) text('▼', W - 36, H - 28, 15, '#d83030');
+}
+
+// ---------------- メインループ ----------------
+function update() {
+  switch (state) {
+    case 'title': updateTitle(); break;
+    case 'starter': updateStarter(); break;
+    case 'world': updateWorld(); break;
+    case 'dialog': updateDialog(); break;
+    case 'menu': updateMenu(); break;
+    case 'party':
+      if (partyUI.mode === 'field' || partyUI.mode === 'potion') updatePartyField();
+      break;
+    case 'stats': {
+      let k;
+      while ((k = popKey())) if (k === 'A' || k === 'B') { sndCancel(); state = 'party'; }
+      break;
+    }
+    case 'bag': updateBag(); break;
+    case 'battle': updateBattle(); break;
+  }
+}
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  switch (state) {
+    case 'title': drawTitle(); break;
+    case 'starter': drawStarter(); break;
+    case 'world': drawWorld(); break;
+    case 'dialog': drawDialog(); break;
+    case 'menu': drawMenu(); break;
+    case 'party': drawPartyField(); break;
+    case 'stats': drawStats(); break;
+    case 'bag': drawBag(); break;
+    case 'battle': drawBattle(); break;
+  }
+}
+function loop() {
+  frame++;
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+
+// ---------------- デバッグ用フック ----------------
+window.dbg = {
+  newGame(sid) {
+    party = [makeMonster(sid || 'hibaguma', 5)];
+    items = { capsule: 5, potion: 3 }; flags = {}; box = [];
+    state = 'world';
+  },
+  battle(sid, lv) { startWildBattle(makeMonster(sid || 'birimushi', lv || 3)); },
+  state() { return state; },
+  press(k) { pressQueue.push(k); },
+  party() { return party; },
+};
+</script>
+</body>
+</html>
